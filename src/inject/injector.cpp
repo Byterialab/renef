@@ -407,8 +407,8 @@ int create_memfd_from_file(const char *so_path) {
 //
 // So do not put more than ONE instruction into malloc(). Stage 1 goes into
 // unused zero padding after the end of libc's executable segment (same
-// mapping, so within reach of a plain `B`), and malloc+0 becomes a single
-// `B cave`. A one-word write is atomic for the threads executing it, in
+// mapping, so within reach of a plain `B`), and the patch site
+// (malloc_patch_site) becomes a single `B cave`. A one-word write is atomic for the threads executing it, in
 // both directions. Waiting threads loop inside the cave; when injection is
 // done their loop slots are rewritten to `B malloc`, which is correct no
 // matter when - or how late - each of them runs again. No sleeps, no
@@ -418,6 +418,46 @@ int create_memfd_from_file(const char *so_path) {
 static uint32_t arm64_b(uintptr_t from, uintptr_t to) {
   int64_t delta = (int64_t)to - (int64_t)from;
   return 0x14000000u | (uint32_t)((delta >> 2) & 0x03FFFFFF);
+}
+
+// `paciasp`/`pacibsp` act as an implicit `bti c`.
+static bool arm64_is_bti_landing_pad(uint32_t insn) {
+  static const uint32_t kLandingPads[] = {
+      0xd503245f, // bti c
+      0xd503249f, // bti j
+      0xd50324df, // bti jc
+      0xd503233f, // paciasp
+      0xd503237f, // pacibsp
+  };
+  for (uint32_t pad : kLandingPads) {
+    if (insn == pad) return true;
+  }
+  return false;
+}
+
+// Where to put the injector's branch into malloc().
+//
+// On a CPU with BTI, libc (built with BTI) has its text mapped as guarded
+// pages, and every indirect call into malloc() - all of them, since they
+// go through the PLT (`br x17`) - must land on a BTI landing pad. On
+// Android 17 malloc+0 is `paciasp`, which is one. Overwriting it with
+// `B cave` makes the next caller fault with SIGILL (ILL_ILLOPC) at
+// malloc+0 although the word there is a valid branch. So when malloc
+// starts with a landing pad, keep it and patch the next instruction.
+// That instruction is never executed from the patched copy: it is
+// restored before anyone returns to it (stage 2 jumps back to it, and
+// cave waiters branch to it), so it may be any instruction.
+static uintptr_t malloc_patch_site(int pid, uintptr_t malloc_addr) {
+  auto head = read_memory(pid, malloc_addr, 4);
+  if (head.size() != 4) return malloc_addr;
+  uint32_t insn;
+  memcpy(&insn, head.data(), 4);
+  if (arm64_is_bti_landing_pad(insn)) {
+    std::cout << "  → malloc+0 is a BTI landing pad (0x" << std::hex << insn
+              << std::dec << "), patching malloc+4\n";
+    return malloc_addr + 4;
+  }
+  return malloc_addr;
 }
 
 static std::vector<uint8_t> le32_words(const std::vector<uint32_t> &words) {
@@ -498,14 +538,15 @@ static uintptr_t find_code_cave(int pid, const char *lib_path,
 // Pre-lock part of stage 1 = its first 6 instructions (spin-lock on the
 // shared variable). A thread can only be inside these while it has NOT
 // taken the lock, i.e. while it has not touched sp or saved anything, so
-// sending it back to malloc+0 from any of the six slots is always correct.
+// sending it back to the patch site from any of the six slots is always
+// correct.
 static const size_t STAGE1_PRELOCK_WORDS = 6;
 
 static std::vector<uint8_t> cave_back_to_malloc(uintptr_t cave,
-                                                uintptr_t malloc_addr) {
+                                                uintptr_t patch_addr) {
   std::vector<uint32_t> words;
   for (size_t i = 0; i < STAGE1_PRELOCK_WORDS; i++) {
-    words.push_back(arm64_b(cave + i * 4, malloc_addr));
+    words.push_back(arm64_b(cave + i * 4, patch_addr));
   }
   return le32_words(words);
 }
@@ -531,7 +572,9 @@ static void restore_cave_later(int pid, uintptr_t cave,
 #endif
 }
 
-static bool inject_via_code_cave(int pid, uintptr_t malloc_addr,
+// patch_addr: malloc+0, or malloc+4 when malloc starts with a BTI landing
+// pad (see malloc_patch_site).
+static bool inject_via_code_cave(int pid, uintptr_t patch_addr,
                                  uintptr_t timezone_addr, uintptr_t cave,
                                  const std::vector<uint8_t> &stage1,
                                  const std::vector<uint8_t> &stage2,
@@ -540,7 +583,7 @@ static bool inject_via_code_cave(int pid, uintptr_t malloc_addr,
             << stage1.size() << "B, single-instruction malloc patch)\n";
 
   std::cout << "[4/7] Backing up original memory...\n";
-  auto malloc_backup = read_memory(pid, malloc_addr, 4);
+  auto malloc_backup = read_memory(pid, patch_addr, 4);
   auto cave_backup = read_memory(pid, cave, stage1.size());
   auto timezone_backup = read_memory(pid, timezone_addr, 8);
   if (malloc_backup.size() != 4 || cave_backup.size() != stage1.size() ||
@@ -550,14 +593,14 @@ static bool inject_via_code_cave(int pid, uintptr_t malloc_addr,
   }
   std::cout << "  ✓ Backup complete\n";
 
-  auto back_to_malloc = cave_back_to_malloc(cave, malloc_addr);
+  auto back_to_malloc = cave_back_to_malloc(cave, patch_addr);
 
   // Undo for every failure path below. Order matters: malloc first (one
   // atomic word), then release anyone parked in the cave, then the lock
   // variable (a zero lock byte must never be visible while a thread could
   // still take the lock).
   auto rollback = [&]() {
-    write_memory(pid, malloc_addr, malloc_backup);
+    write_memory(pid, patch_addr, malloc_backup);
     write_memory(pid, cave, back_to_malloc);
     write_memory(pid, timezone_addr, timezone_backup);
     restore_cave_later(pid, cave, back_to_malloc, cave_backup);
@@ -574,8 +617,8 @@ static bool inject_via_code_cave(int pid, uintptr_t malloc_addr,
     write_memory(pid, timezone_addr, timezone_backup);
     return false;
   }
-  // Only now make it reachable: one word at malloc+0.
-  if (!write_memory(pid, malloc_addr, le32_words({arm64_b(malloc_addr, cave)}))) {
+  // Only now make it reachable: one word at the patch site.
+  if (!write_memory(pid, patch_addr, le32_words({arm64_b(patch_addr, cave)}))) {
     std::cerr << " Failed to patch malloc\n";
     write_memory(pid, cave, cave_backup);
     write_memory(pid, timezone_addr, timezone_backup);
@@ -619,14 +662,14 @@ static bool inject_via_code_cave(int pid, uintptr_t malloc_addr,
   //     callers run the real function. This has to happen BEFORE stage 2
   //     starts: stage 2 calls dlopen(), and the library's constructors
   //     call malloc() themselves on the very thread that holds the lock.
-  if (!write_memory(pid, malloc_addr, malloc_backup)) {
+  if (!write_memory(pid, patch_addr, malloc_backup)) {
     std::cerr << "Failed to restore malloc\n";
     rollback();
     return false;
   }
 
   // (b) Release the threads waiting for the lock in the cave: each of the
-  //     six pre-lock slots now branches to malloc+0. The lock holder is
+  //     six pre-lock slots now branches to the patch site. The lock holder is
   //     past these slots by definition (it published the map address).
   if (!write_memory(pid, cave, back_to_malloc)) {
     std::cerr << "Warning: Failed to release waiters in the code cave\n";
@@ -881,8 +924,10 @@ bool inject(int pid, const char *so_path) {
     return dlopen_ok;
 
   } else {
+    // After the BTI landing pad, if malloc() starts with one.
+    uintptr_t patch_addr = malloc_patch_site(pid, malloc_addr);
     auto stage2 = shellcode::arm64_stage2_dlopen_linjector(
-        dlopen_addr, final_path, malloc_addr);
+        dlopen_addr, final_path, patch_addr);
     auto stage1 =
         shellcode::arm64_stage1_linjector_exact(timezone_addr, stage2.size());
     std::cout << "  ✓ Stage1: " << stage1.size() << "B, Stage2: " << stage2.size()
@@ -891,19 +936,19 @@ bool inject(int pid, const char *so_path) {
     // Preferred path - stage 1 in a code cave, malloc()
     // patched with a single branch. Falls back to the original in-place
     // scheme below only when libc has no usable padding after its text.
-    uintptr_t cave = find_code_cave(pid, libc_path, libc_base, malloc_addr, stage1.size());
+    uintptr_t cave = find_code_cave(pid, libc_path, libc_base, patch_addr, stage1.size());
     // Escape hatch: RENEF_NO_CODE_CAVE=1 in renef_server's environment
     // forces the original in-place scheme (also used to measure it).
     if (getenv("RENEF_NO_CODE_CAVE")) {
       cave = 0;
     }
     if (cave) {
-      return inject_via_code_cave(pid, malloc_addr, timezone_addr, cave, stage1, stage2, so_path);
+      return inject_via_code_cave(pid, patch_addr, timezone_addr, cave, stage1, stage2, so_path);
     }
     std::cout << "  ⚠ No code cave after libc text, using in-place malloc patch\n";
 
     std::cout << "[4/7] Backing up original memory...\n";
-    auto malloc_backup = read_memory(pid, malloc_addr, stage1.size());
+    auto malloc_backup = read_memory(pid, patch_addr, stage1.size());
     auto timezone_backup = read_memory(pid, timezone_addr, 8);
     if (malloc_backup.empty() || timezone_backup.empty()) {
       std::cerr << " Failed to backup memory\n";
@@ -917,7 +962,7 @@ bool inject(int pid, const char *so_path) {
       std::cerr << " Failed to zero timezone\n";
       return false;
     }
-    if (!write_memory(pid, malloc_addr, stage1)) {
+    if (!write_memory(pid, patch_addr, stage1)) {
       std::cerr << " Failed to write stage1\n";
       write_memory(pid, timezone_addr, timezone_backup);
       return false;
@@ -943,7 +988,7 @@ bool inject(int pid, const char *so_path) {
         timeout_counter++;
         if (timeout_counter > MAX_TIMEOUT) {
           std::cerr << " Timeout waiting for malloc trigger\n";
-          write_memory(pid, malloc_addr, malloc_backup);
+          write_memory(pid, patch_addr, malloc_backup);
           write_memory(pid, timezone_addr, timezone_backup);
           return false;
         }
@@ -961,7 +1006,7 @@ bool inject(int pid, const char *so_path) {
       timeout_counter++;
       if (timeout_counter > MAX_TIMEOUT) {
         std::cerr << " Timeout waiting for malloc trigger\n";
-        write_memory(pid, malloc_addr, malloc_backup);
+        write_memory(pid, patch_addr, malloc_backup);
         write_memory(pid, timezone_addr, timezone_backup);
         return false;
       }
@@ -978,14 +1023,14 @@ bool inject(int pid, const char *so_path) {
     std::cout << "  ✓ Stage2 written to new map\n";
 
     auto loop = shellcode::arm64_infinite_loop();
-    if (!write_memory(pid, malloc_addr, loop)) {
+    if (!write_memory(pid, patch_addr, loop)) {
       std::cerr << "Failed to write infinite loop\n";
       return false;
     }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
-    if (!write_memory(pid, malloc_addr, malloc_backup)) {
+    if (!write_memory(pid, patch_addr, malloc_backup)) {
       std::cerr << "Warning: Failed to restore malloc\n";
     }
     if (!write_memory(pid, timezone_addr, timezone_backup)) {

@@ -65,6 +65,12 @@ inline std::vector<uint8_t> arm64_infinite_loop() {
   return {0x00, 0x00, 0x00, 0x14};
 }
 
+// The jump back into libc uses `ret x8`, not `br x8`. On a CPU with BTI,
+// libc's text is mapped as guarded pages, and an indirect branch (`br`)
+// may only land on a BTI landing pad (`bti`, `paciasp`, ...). The jump-back
+// target is the patched instruction, which is the one AFTER malloc's
+// landing pad (see injector.cpp), so `br` there faults with SIGILL.
+// `ret` sets no branch type and is not checked.
 inline std::vector<uint8_t>
 arm64_stage2_dlopen_linjector(uint64_t dlopen_addr, const char *lib_path,
                               uint64_t jmp_back_addr) {
@@ -77,7 +83,7 @@ arm64_stage2_dlopen_linjector(uint64_t dlopen_addr, const char *lib_path,
   // 20-83: ldp register restores
   // 84-87: add sp, sp, #256
   // 88-91: ldr x8, jmp_back (offset 144, imm19=18)
-  // 92-95: br x8
+  // 92-95: ret x8
   // 96-99: brk #1 (fail path)
   // 100-127: path "/data/local/tmp/libagent.so\0" (28 bytes)
   // 128-135: dlopen_mode (RTLD_NOW = 2)
@@ -178,8 +184,8 @@ arm64_stage2_dlopen_linjector(uint64_t dlopen_addr, const char *lib_path,
       0x58, // ldr x8, #56 (back at 144)
       0x00,
       0x01,
-      0x1f,
-      0xd6, // br x8
+      0x5f,
+      0xd6, // ret x8 (not `br`: see the BTI note above this function)
       0x20,
       0x00,
       0x20,
